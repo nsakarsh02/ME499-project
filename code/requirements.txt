@@ -2,3 +2,4 @@ numpy
 pandas
 Pillow
 openpyxl
+matplotlib>=3.10

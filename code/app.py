@@ -26,7 +26,11 @@ class Handler(BaseHTTPRequestHandler):
         if not BUNDLE.exists():
             self.send(503, {"error": "Training results are unavailable. Run train.py with the project workbook."})
             return None
-        return json.loads(BUNDLE.read_text(encoding="utf8"))
+        data = json.loads(BUNDLE.read_text(encoding="utf8"))
+        if data.get("schema") != 3:
+            self.send(503, {"error": "Regenerate the five splits with py code/train.py, then refresh."})
+            return None
+        return data
 
     def do_GET(self):
         if self.path == "/":
@@ -34,7 +38,7 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path == "/evaluation":
             data = self.bundle()
             if data:
-                self.send(200, {k: data[k] for k in ("cases", "stats", "train_count")})
+                self.send(200, {k: data[k] for k in ("cases", "stats", "train_count", "folds")})
         else:
             self.send(404, {"error": "Unknown route"})
 

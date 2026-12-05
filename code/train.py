@@ -1,4 +1,4 @@
-"""Build all models and score every workbook test row."""
+"""Build five experiment-balanced splits and refit the upload model on all coupons."""
 import argparse
 import json
 import math
@@ -9,7 +9,7 @@ import numpy as np
 from openpyxl import load_workbook
 
 from features import MODES, extract
-from model import train, predict
+from model import apply, bases, combine, fusion_inputs, heads, train, predict
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -100,12 +100,13 @@ def select_penalty(rows):
         fold_scores = []
         for fold in folds:
             held = set(fold.tolist())
-            model = train([r for i, r in enumerate(rows) if i not in held], penalty)
+            model = train([r for i, r in enumerate(rows) if i not in held], penalty, calibrate_penalty=True)
             errors = []
             for i in fold:
                 row = rows[i]
-                predicted = predict(model, row["inputs"])["fusion"].get("strength")
-                if predicted is not None and row["strength"] is not None:
+                _, vector = combine(model["base"], row["inputs"])
+                if vector is not None and "strength" in model["fusion"] and row["strength"] is not None:
+                    predicted = apply(model["fusion"]["strength"], vector)
                     errors.append((predicted - row["strength"]) ** 2)
             fold_scores.append(dict(n=len(errors), sse=sum(errors)))
         count = sum(f["n"] for f in fold_scores)
@@ -115,6 +116,63 @@ def select_penalty(rows):
     if not candidates:
         raise ValueError("No validation samples have a measured and predicted strength")
     return min(candidates, key=lambda c: c["mse"])
+
+
+def experiment_splits(rows):
+    groups = {}
+    for i, row in enumerate(rows):
+        groups.setdefault(row["group"], []).append(i)
+    rng = np.random.default_rng(4992026)
+    splits = [set() for _ in range(5)]
+    for name, group in groups.items():
+        quota = sum(rows[i]["split"] == "test" for i in group)
+        if 5 * quota < len(group):
+            raise ValueError(f"{name}: workbook quota {quota} cannot cover {len(group)} coupons in five splits")
+        order = rng.permutation(group)
+        for fold, held in enumerate(splits):
+            # Walk the same shuffled group cyclically so every coupon gets a turn.
+            start = fold * quota
+            held.update(int(order[j % len(order)]) for j in range(start, start + quota))
+    return splits
+
+
+def make_baseline(training):
+    baseline = {}
+    for k in ("strength", "curve"):
+        labels = [r[k] for r in training if r[k] is not None]
+        if labels:
+            baseline[k] = float(np.median(labels) if k == "strength" else np.mean(labels))
+    return baseline
+
+
+def fit_and_evaluate(rows):
+    cases, folds = [], []
+    held_vectors = [[] for _ in rows]
+    for fold, held in enumerate(experiment_splits(rows), start=1):
+        training = [row for i, row in enumerate(rows) if i not in held and row["inputs"]]
+        penalty = select_penalty(training)["penalty"]
+        fitted = train(training, penalty)
+        baseline = make_baseline(training)
+        fold_cases = []
+        for i in sorted(held):
+            row = rows[i]
+            preds = predict(fitted, row["inputs"])
+            vector = fusion_inputs(preds)
+            if vector is not None:
+                held_vectors[i].append(vector)
+            preds["baseline"] = baseline if preds["fusion"] else {}
+            fold_cases.append(dict(row, fold=fold, split="test", inputs=list(row["inputs"]), predictions=preds))
+        folds.append(dict(fold=fold, train=len(training), test=len(held), penalty=penalty,
+                          stats=evaluate(fold_cases)))
+        cases.extend(fold_cases)
+
+    # Each coupon contributes once to the final fusion fit, including repeat holdouts.
+    vectors = [np.mean(v, axis=0) if v else None for v in held_vectors]
+    penalties = [f["penalty"] for f in folds]
+    penalty = max(sorted(set(penalties)), key=penalties.count)
+    model = dict(base=bases(rows, penalty), fusion=heads(rows, vectors, penalty, targets=("curve",)))
+    return dict(schema=3, model=model, penalty=penalty, folds=folds, cases=cases,
+                stats=evaluate(cases), train_count=sum(bool(r["inputs"]) for r in rows))
 
 
 def build(workbook):
@@ -147,28 +205,13 @@ def build(workbook):
                 except Exception as exc:
                     row["issues"].append(f"{m}: {exc}")
         rows.append(row)
-    training = [r for r in rows if r["split"] != "test" and r["inputs"]]
-    cv = select_penalty(training)
-    model = train(training, cv["penalty"])
-    baseline = {}
-    for k in ("strength", "curve"):
-        labels = [r[k] for r in training if r[k] is not None]
-        if labels:
-            baseline[k] = float(np.median(labels) if k == "strength" else np.mean(labels))
-    cases = []
-    for r in rows:
-        if r["split"] == "test":
-            preds = predict(model, r["inputs"])
-            preds["baseline"] = baseline if preds["fusion"] else {}
-            cases.append(dict(r, inputs=list(r["inputs"]), predictions=preds))
-    bundle = dict(model=model, cases=cases, stats=evaluate(cases), train_count=len(training),
-                  issues=[(r["group"], r["sample"], r["issues"]) for r in rows if r["issues"]])
-    bundle["stats"]["fusion"]["cv"] = cv
+    bundle = fit_and_evaluate(rows)
+    bundle["issues"] = [(r["group"], r["sample"], r["issues"]) for r in rows if r["issues"]]
     tmp = BUNDLE.with_suffix(".tmp")
     tmp.write_text(json.dumps(bundle, allow_nan=False), encoding="utf8")
     tmp.replace(BUNDLE)
-    print(f"Trained on {len(training)} samples. Evaluated {len(cases)} test rows.", flush=True)
-    print(bundle["stats"]["fusion"])
+    print(f"Final fit: {bundle['train_count']} coupons. Five splits: {len(bundle['cases'])} test predictions.")
+    print(f"Pooled fusion RMSE: {bundle['stats']['fusion'].get('rmse')} N")
 
 
 if __name__ == "__main__":

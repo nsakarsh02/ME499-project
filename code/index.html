@@ -5,13 +5,14 @@
 *{box-sizing:border-box}body{margin:0;background:#eff2ef;color:#142c2a;font:16px "Segoe UI",sans-serif}main{max-width:1250px;margin:auto;padding:5vh 4vw}h1{font-size:clamp(32px,6vw,64px);letter-spacing:-.055em;margin:0 0 24px}nav{display:flex;gap:8px;border-bottom:1px solid #aabbb3;padding-bottom:15px}button,select{font:inherit;border:1px solid #9eafa6;border-radius:5px;padding:9px 16px;background:white;color:inherit;cursor:pointer}button[aria-pressed=true],button[type=submit]{background:#184b40;color:white}section{margin:28px 0}form{display:grid;gap:18px;padding:24px;background:white;border:1px solid #ced8d1;border-radius:8px}label{display:grid;gap:7px;font-weight:600}input{font:inherit;max-width:100%}form button{justify-self:start}.scroll{overflow:auto;max-height:65vh}table{width:100%;border-collapse:collapse;background:white;font-size:14px}td,th{text-align:left;padding:10px;border-bottom:1px solid #dce2dd;white-space:nowrap}th{position:sticky;top:0;background:#dfe8e1}p{line-height:1.5}#status,#note{color:#6b4123}h2{letter-spacing:-.035em}
 </style>
 <main><h1>Weld Strength Lab</h1><nav><button id="pt" aria-pressed="true">Predict strength</button><button id="et" aria-pressed="false">Test evaluation</button></nav>
-<section id="prediction"><h2>Test a weld sample</h2><p>Select one or more files from the same weld.</p>
+<section id="prediction"><h2>Predict weld strength</h2><p>Select one or more files from the same weld. Fusion averages the strength estimates from the sensors you supply.</p>
 <form id="form"><label>Surface depth · CSV<input name="depth" type="file" accept=".csv"></label><label>Surface image · PNG<input name="image" type="file" accept=".png"></label><label>DDC0 recording · SQLite<input name="ddc0" type="file" accept=".db"></label><button type="submit">Run prediction</button></form>
 <p id="status" role="status"></p><div id="result"></div></section>
-<section id="evaluation" hidden><h2>Held-out evaluation</h2><p id="note" role="status"></p>
+<section id="evaluation" hidden><h2>Five-split test evaluation</h2><p id="note" role="status"></p>
+<div id="folds"></div><label>Test results to display<select id="fold"><option value="">All five splits pooled</option></select></label>
 <label>Strength accuracy tolerance (% of measured force)<input id="tolerance" type="number" min="0" step="any" value="10"></label>
 <p>A strength prediction counts as correct when its absolute error falls within the selected tolerance. Curve accuracy counts correct curve-availability classifications.</p>
-<div id="metrics"></div><h2>Five-fold strength validation</h2><p id="cvsummary"></p><div id="folds"></div>
+<div id="metrics"></div>
 <h2>Test samples</h2><label>Prediction source<select id="source"><option>fusion</option><option>depth</option><option>image</option><option>ddc0</option><option>baseline</option></select></label><br><div id="cases"></div></section></main>
 <script>
 const el=id=>document.getElementById(id);
@@ -24,12 +25,18 @@ function table(target,headers,rows){
 }
 async function request(url,options){const r=await fetch(url,options),data=await r.json();if(!r.ok)throw Error(data.error);return data}
 let evaluation;
+function selectedCases(){
+ const fold=Number(el('fold').value);
+ return fold?evaluation.cases.filter(c=>c.fold===fold):evaluation.cases;
+}
 function rate(correct,total){return total ? (100*correct/total).toFixed(1)+'% ('+correct+'/'+total+')' : '—'}
 function showMetrics(){
  if(!evaluation)return;
  const tolerance=el('tolerance').valueAsNumber;
- const rows=Object.entries(evaluation.stats).map(([k,s])=>{
- const scored=evaluation.cases.filter(c=>c.strength!=null && c.predictions[k].strength!=null);
+ const fold=evaluation.folds.find(f=>f.fold===Number(el('fold').value));
+ const cases=selectedCases();
+ const rows=Object.entries(fold?fold.stats:evaluation.stats).map(([k,s])=>{
+ const scored=cases.filter(c=>c.strength!=null && c.predictions[k].strength!=null);
  const hits=scored.filter(c=>Math.abs(c.strength-c.predictions[k].strength)<=Math.abs(c.strength)*tolerance/100).length;
  return [k,Number.isFinite(tolerance)&&tolerance>=0?rate(hits,scored.length):'—',s.mse,s.rmse,s.mae,s.r2,rate(Math.round(s.accuracy*s.curve_n),s.curve_n),s.brier]});
  table('metrics',['Model','Strength within tolerance','MSE (N²)','RMSE (N)','MAE (N)','R²','Curve accuracy','Brier score'],rows);
@@ -37,20 +44,24 @@ function showMetrics(){
 el('tolerance').oninput=showMetrics;
 function showCases(){
  if(!evaluation)return;
- table('cases',['Group','Sample','Inputs','Measured N','Predicted N','Error N','Squared error N²','Has curve','P(curve)','Predicted class','Input issues'],evaluation.cases.map(c=>{
+ table('cases',['Split','Experiment','Coupon','Inputs','Measured N','Predicted N','Error N','Squared error N²','Has curve','P(curve)','Predicted class','Input issues'],selectedCases().map(c=>{
  const p=c.predictions[el('source').value], e=c.strength!=null&&p.strength!=null?p.strength-c.strength:null;
- return [c.group,c.sample,c.inputs.join(', ')||'None',c.strength,p.strength,e,e==null?null:e*e,c.curve,p.curve,p.curve==null?null:p.curve>=.5,c.issues.join(', ')]}))
+ return [c.fold,c.group,c.sample,c.inputs.join(', ')||'None',c.strength,p.strength,e,e==null?null:e*e,c.curve,p.curve,p.curve==null?null:p.curve>=.5,c.issues.join(', ')]}))
 }
 async function tab(test){
  el('prediction').hidden=test;el('evaluation').hidden=!test;el('pt').setAttribute('aria-pressed',!test);el('et').setAttribute('aria-pressed',test);
- if(test)try{evaluation=await request('/evaluation');el('note').textContent=evaluation.train_count+' training samples with inputs · '+evaluation.cases.length+' workbook test rows. Metrics use rows with both a label and a prediction.';
+ if(test)try{evaluation=await request('/evaluation');
+ const unique=new Set(evaluation.cases.map(c=>JSON.stringify([c.group,c.sample]))).size;
+ el('note').textContent=evaluation.cases.length+' held-out predictions across '+unique+' distinct coupons. Each split preserves the workbook’s test count per experiment. Pooled metrics count each test appearance.';
+ const select=el('fold'), previous=select.value;
+ select.replaceChildren(new Option('All five splits pooled',''),...evaluation.folds.map(f=>new Option('Split '+f.fold,f.fold)));
+ select.value=previous;
+ table('folds',['Split','Training coupons','Test coupons','Fusion test RMSE (N)'],evaluation.folds.map(f=>[f.fold,f.train,f.test,f.stats.fusion.rmse]));
  showMetrics();showCases();
- const cv=evaluation.stats.fusion.cv;
- if(cv){el('cvsummary').textContent='Training coupons only · Selected ridge penalty '+cv.penalty+' · Pooled validation RMSE '+fmt(Math.sqrt(cv.mse))+' N.';
- table('folds',['Fold','Scored coupons','Validation RMSE (N)'],cv.folds.map((f,i)=>[i+1,f.n,f.n?Math.sqrt(f.sse/f.n):null]))}
  }catch(e){el('note').textContent=e.message}
 }
 el('pt').onclick=()=>tab(false);el('et').onclick=()=>tab(true);el('source').onchange=showCases;
+el('fold').onchange=()=>{showMetrics();showCases()};
 el('form').onsubmit=async e=>{e.preventDefault();el('result').replaceChildren();const files=new FormData();for(const f of e.target.querySelectorAll('input'))if(f.files.length)files.append(f.name,f.files[0]);
  if(![...files.keys()].length){el('status').textContent='Select at least one file.';return}
  const button=e.target.querySelector('button');button.disabled=true;el('status').textContent='Processing measurements…';

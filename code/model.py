@@ -34,9 +34,9 @@ def apply(head, x):
     return float(sigmoid(score) if head["binary"] else score)
 
 
-def heads(rows, inputs, strength_penalty):
+def heads(rows, inputs, strength_penalty, targets=("curve", "strength")):
     result = {}
-    for target in ("curve", "strength"):
+    for target in targets:
         pairs = [(x, r[target]) for x, r in zip(inputs, rows) if x is not None and r[target] is not None]
         if pairs:
             x, y = zip(*pairs)
@@ -49,16 +49,21 @@ def bases(rows, strength_penalty):
 
 
 def combine(models, inputs):
-    detail, vector = {}, []
+    detail = {mode: {k: apply(h, inputs[mode]) for k, h in models[mode].items()} if mode in inputs else {}
+              for mode in MODES}
+    return detail, fusion_inputs(detail)
+
+
+def fusion_inputs(detail):
+    vector = []
     for mode in MODES:
-        preds = {k: apply(h, inputs[mode]) for k, h in models[mode].items()} if mode in inputs else {}
-        detail[mode] = preds
+        preds = detail[mode]
         for target in ("curve", "strength"):
             vector.extend([preds.get(target, 0), int(target in preds)])
-    return detail, vector if any(detail.values()) else None
+    return vector if any(detail[m] for m in MODES) else None
 
 
-def train(rows, strength_penalty=10):
+def train(rows, strength_penalty=10, *, calibrate_penalty=False):
     if len(rows) < 3:
         raise ValueError("Need at least three training coupons with readable inputs")
     folds = np.array_split(np.random.default_rng(499).permutation(len(rows)), min(5, len(rows)))
@@ -68,11 +73,17 @@ def train(rows, strength_penalty=10):
         local = bases([r for i, r in enumerate(rows) if i not in held], strength_penalty)
         for i in held:
             vectors[i] = combine(local, rows[i]["inputs"])[1]
-    return dict(base=bases(rows, strength_penalty), fusion=heads(rows, vectors, strength_penalty))
+    # Preserve the established training-only score used to select sensor penalties.
+    targets = ("strength",) if calibrate_penalty else ("curve",)
+    return dict(base=bases(rows, strength_penalty), fusion=heads(rows, vectors, strength_penalty, targets=targets))
 
 
 def predict(model, inputs):
     detail, vector = combine(model["base"], inputs)
-    detail["fusion"] = {k: apply(h, vector) for k, h in model["fusion"].items()} if vector is not None else {}
+    strengths = [detail[m]["strength"] for m in MODES if "strength" in detail[m]]
+    fused = {"strength": float(np.mean(strengths))} if strengths else {}
+    if vector is not None and "curve" in model["fusion"]:
+        fused["curve"] = apply(model["fusion"]["curve"], vector)
+    detail["fusion"] = fused
     return detail
 
